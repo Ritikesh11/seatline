@@ -26,9 +26,20 @@ class Order(BaseModel):
     quantity: int = Field(strict=True, ge=1, le=8)
 
 
+BookingState = Literal["held", "confirmed", "sold_out", "expired", "cancelled"]
+
+
+class BookingChange(BaseModel):
+    state: BookingState
+    recorded_at: datetime
+    available_delta: int | None = Field(
+        description="Change in free seats. Null for a snapshot imported during upgrade."
+    )
+
+
 class Booking(Order):
     id: UUID
-    state: Literal["held", "confirmed", "sold_out", "expired", "cancelled"]
+    state: BookingState
     hold_until: datetime | None = None
 
 
@@ -61,13 +72,13 @@ async def lifespan(app: FastAPI):
         kwargs={"row_factory": dict_row, "connect_timeout": 3},
         open=False,
     ) as pool:
-        app.state.pool = pool
-        yield
+        # Scope the pool to this ASGI lifespan, including overlapping test clients.
+        yield {"pool": pool}
 
 
 app = FastAPI(
     title="Seatline",
-    version="2.0.0",
+    version="2.1.0",
     description="Local booking demo. X-Demo-Customer is a simulated identity.",
     lifespan=lifespan,
     responses={503: {"description": "Database busy or unavailable. Retry with the same key."}},
@@ -86,7 +97,7 @@ def unavailable(request: Request, exc: Exception):
 
 
 def pool_for(request: Request) -> ConnectionPool:
-    return request.app.state.pool
+    return request.state.pool
 
 
 Pool = Annotated[ConnectionPool, Depends(pool_for)]
@@ -94,11 +105,19 @@ Pool = Annotated[ConnectionPool, Depends(pool_for)]
 
 @app.get("/ready")
 def ready(pool: Pool):
-    """Check connectivity and whether the v2 schema is installed."""
+    """Check connectivity and whether the booking history schema is installed."""
     with pool.connection() as db:
         try:
             db.execute("SELECT hold_until FROM bookings LIMIT 0")
             db.execute("SELECT remaining FROM events LIMIT 0")
+            db.execute(
+                "SELECT seq,booking_id,state,recorded_at,available_delta FROM booking_history LIMIT 0"
+            )
+            if not db.execute(
+                """SELECT 1 FROM pg_trigger WHERE tgrelid='bookings'::regclass
+                   AND tgname='booking_change' AND tgenabled IN ('O','A')"""
+            ).fetchone():
+                raise HTTPException(503, "Run the schema initializer")
         except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
             raise HTTPException(503, "Run the schema initializer") from None
     return {"ready": True}
@@ -216,6 +235,21 @@ def owned_booking(db, booking_id, customer):
 def lookup(booking_id: UUID, customer: Customer, pool: Pool) -> Booking:
     with pool.connection() as db:
         return owned_booking(db, booking_id, customer)
+
+
+@app.get("/bookings/{booking_id}/history", responses={404: {}})
+def history(booking_id: UUID, customer: Customer, pool: Pool) -> list[BookingChange]:
+    """List the owner's state changes, oldest first. Replays add no entries."""
+    with pool.connection() as db:
+        # Resolve ownership and expire due holds while holding the same event lock
+        # used by writers. The read includes any expiry caused by this request.
+        owned_booking(db, booking_id, customer)
+        rows = db.execute(
+            """SELECT state,recorded_at,available_delta FROM booking_history
+               WHERE booking_id=%s ORDER BY seq""",
+            (booking_id,),
+        )
+        return [BookingChange(**row) for row in rows]
 
 
 @app.post(

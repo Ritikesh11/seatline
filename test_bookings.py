@@ -1,41 +1,26 @@
-import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from uuid import uuid4
 
-import psycopg
 import pytest
-from fastapi.testclient import TestClient
-from psycopg.conninfo import make_conninfo
 
 import main
+from workshop import collect, isolated_workshop
 
 
 @pytest.fixture
-def api(monkeypatch):
-    # Never truncate a developer's tables. Each test owns one disposable schema.
-    dsn = os.environ["TEST_DATABASE_URL"]
-    schema = "test_" + uuid4().hex
-    with psycopg.connect(dsn, autocommit=True) as admin:
-        admin.execute(f"CREATE SCHEMA {schema}")
-        try:
-            monkeypatch.setenv(
-                "DATABASE_URL", make_conninfo(dsn, options=f"-csearch_path={schema}")
+def api():
+    with isolated_workshop() as client:
+        yield client
+        with main.connect() as db:
+            assert (
+                db.execute(
+                    """SELECT e.code FROM events e LEFT JOIN bookings b
+                   ON b.event=e.code AND b.state IN ('confirmed','held') GROUP BY e.code
+                   HAVING capacity <> remaining + coalesce(sum(quantity),0)"""
+                ).fetchall()
+                == []
             )
-            main.initialize()
-            with TestClient(main.app) as client:
-                yield client
-            with main.connect() as db:
-                assert (
-                    db.execute(
-                        """SELECT e.code FROM events e LEFT JOIN bookings b
-                       ON b.event=e.code AND b.state IN ('confirmed','held') GROUP BY e.code
-                       HAVING capacity <> remaining + coalesce(sum(quantity),0)"""
-                    ).fetchall()
-                    == []
-                )
-        finally:
-            admin.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 def identity():
@@ -276,3 +261,101 @@ def test_upgrade_preserves_v1_booking(api):
     assert buy(api, h, 4).json() == original
     assert hold(api).status_code == 201
     assert left(api) == 5
+
+
+def changes(api, path, headers):
+    result = api.get(path + "/history", headers=headers)
+    assert result.status_code == 200
+    return [(row["state"], row["available_delta"]) for row in result.json()]
+
+
+def test_history_reports_only_committed_changes(api):
+    h = identity()
+    orders = race(10, lambda: hold(api, h))
+    path = "/bookings/" + orders[0].json()["id"]
+    race(8, lambda: api.post(path + "/confirm", headers=h))
+    race(8, lambda: api.delete(path, headers=h))
+    assert hold(api, h).json()["state"] == "cancelled"
+    assert api.post(path + "/confirm", headers=h).status_code == 409
+    assert changes(api, path, h) == [("held", -3), ("confirmed", 0), ("cancelled", 3)]
+    assert left(api) == 12
+
+
+def test_history_owner_and_privacy(api):
+    h = identity()
+    path = "/bookings/" + buy(api, h, 2).json()["id"] + "/history"
+    assert api.get(path).status_code == 422
+    assert api.get(path, headers=identity()).status_code == 404
+    assert api.get(f"/bookings/{uuid4()}/history", headers=h).status_code == 404
+    [row] = api.get(path, headers=h).json()
+    assert set(row) == {"state", "available_delta", "recorded_at"}
+    assert row["state"] == "confirmed" and row["available_delta"] == -2
+    assert main.BookingChange(**row).recorded_at.tzinfo is not None
+
+
+def test_history_is_first_read_after_deadline(api):
+    h = identity()
+    booking = hold(api, h, 7).json()
+    path = "/bookings/" + booking["id"]
+    expire(booking)
+    for reply in race(8, lambda: changes(api, path, h)):
+        assert reply == [("held", -7), ("expired", 7)]
+    assert left(api) == 12
+
+
+def test_history_for_rejection_and_cancelled_hold(api):
+    customer, other = identity(), identity()
+    path = "/bookings/" + hold(api, customer, 8).json()["id"]
+    rejected = "/bookings/" + buy(api, other, 5).json()["id"]
+    api.delete(path, headers=customer)
+    assert buy(api, other, 5).status_code == 409
+    assert changes(api, rejected, other) == [("sold_out", 0)]
+    assert changes(api, path, customer) == [("held", -8), ("cancelled", 8)]
+
+
+def test_upgrade_backfills_one_honest_snapshot(api):
+    h = identity()
+    path = "/bookings/" + buy(api, h, 3).json()["id"]
+    with main.connect() as db:
+        db.execute("DROP TRIGGER booking_change ON bookings")
+    assert api.get("/ready").status_code == 503
+    with main.connect() as db:
+        db.execute("DROP TABLE booking_history")
+    assert api.get("/ready").status_code == 503
+    main.initialize()
+    assert api.get("/ready").status_code == 200
+    api.delete(path, headers=h)
+    main.initialize()
+    assert changes(api, path, h) == [("confirmed", None), ("cancelled", 3)]
+
+
+def test_history_rolls_back_with_inventory(api):
+    h = identity()
+    booking = hold(api, h).json()
+    path = "/bookings/" + booking["id"]
+    with main.connect() as db, db.transaction(force_rollback=True):
+        db.execute("UPDATE bookings SET state='cancelled' WHERE id=%s", (booking["id"],))
+        db.execute("UPDATE events SET remaining=remaining+3 WHERE code='workshop'")
+        assert db.execute("SELECT count(*) AS n FROM booking_history").fetchone()["n"] == 2
+    assert changes(api, path, h) == [("held", -3)]
+    assert left(api) == 9
+
+
+def test_trace_has_only_route_templates_status_and_timings(api):
+    rows = collect(api, 3)
+    assert [(r["route"], r["status"]) for r in rows] == [
+        ("POST /bookings", 201),
+        ("DELETE /bookings/{booking_id}", 200),
+        ("GET /events/{code}", 200),
+    ] * 3
+    assert all(set(r) == {"route", "status", "ms"} and r["ms"] >= 0 for r in rows)
+    assert left(api) == 12
+
+
+def test_workshop_schema_isolated_from_existing_orders(api):
+    buy(api, qty=4)
+    with isolated_workshop() as other:
+        assert left(other) == 12
+        assert left(api) == 8
+        collect(other, 1)
+    assert left(api) == 8
